@@ -124,7 +124,7 @@ Signed in through the preview browser as the desk account. Demo rows were loaded
 - **Flow:** Start review → note required → Ownership verified → pickup window → Mark ready for pickup → collected by
   "Asha Rao", ID checked → case returned. Item and report statuses changed; history listed all four steps.
 - **Numbers:** with demo rows 6 logged, 1 returned, 16.7%, median 0.1 h. Without demo rows: zeros and the explanation.
-- **Found items:** list, search/filter fields and the item detail panel opened. Demo data labels show.
+- **Found items:** list, search/filter fields and the item detail panel opened.
 
 ### UI bugs found by this run, and fixed
 

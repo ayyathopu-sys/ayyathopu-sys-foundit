@@ -27,7 +27,7 @@ npm run dev                                    # UI at http://127.0.0.1:5173
 | Closed case with a record | `transition()` in `src/foundit/workflow.ts` | `reported → in_review → ready_for_pickup → returned`, with an audit row and a handover row for each step |
 | Dashboard numbers from real rows | `GET /api/dashboard` | One SQL query per number, over `found_items` and `handovers`, with `is_demo` split. `?includeDemo=1` adds demo rows and the page says so |
 | Demo data stays separate | `POST /api/demo/seed`, `POST /api/demo/reset` | Demo rows carry `is_demo = 1`, the dashboard leaves them out unless asked, and reset deletes only `demo-` ids |
-| Every button works | All screens | `npm run check:api` drives the real API through 77 checks; every visible action has a handler |
+| Every button works | All screens | `npm run check:api` drives the real API through 80 checks; every visible action has a handler |
 
 ## Scores: what each part means
 
@@ -78,7 +78,7 @@ prove. See `docs/LIMITATIONS.md`.
 
 ```bash
 npm test           # unit and render tests: matching, workflow, UI semantics
-npm run check:api  # 77 end-to-end API checks against real SQLite
+npm run check:api  # 80 end-to-end API checks against real SQLite
 npm run typecheck
 npm run build
 ```

@@ -65,7 +65,7 @@ dependency and a claim the product cannot show. The prompt is also small: fill c
 
 ```bash
 npm test           # unit, render and icon tests
-npm run check:api  # 77 end-to-end API checks, with the demo seed
+npm run check:api  # 80 end-to-end API checks, with the demo seed
 npm run typecheck
 npm run build
 ```
