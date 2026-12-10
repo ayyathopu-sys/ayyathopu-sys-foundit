@@ -41,6 +41,13 @@ class D1 {
   prepare(sql: string) {
     return new Stmt(this.db, sql);
   }
+
+  async batch(statements: Stmt[]) {
+    for (const statement of statements) {
+      await statement.run();
+    }
+    return [];
+  }
 }
 
 interface User {

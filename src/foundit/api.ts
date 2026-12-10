@@ -217,30 +217,38 @@ export interface NotificationRow {
   createdAt: string;
 }
 
+// Building an Intl formatter is slow, and a list can format hundreds of rows.
+// Keep one formatter per time zone.
+const dateTimeFormats = new Map<string, Intl.DateTimeFormat>();
+const dateFormats = new Map<string, Intl.DateTimeFormat>();
+
+function formatter(cache: Map<string, Intl.DateTimeFormat>, tz: string, withTime: boolean) {
+  let found = cache.get(tz);
+  if (!found) {
+    found = new Intl.DateTimeFormat('en-GB', {
+      timeZone: tz,
+      day: 'numeric',
+      month: 'short',
+      year: 'numeric',
+      ...(withTime ? { hour: '2-digit', minute: '2-digit' } : {}),
+    });
+    cache.set(tz, found);
+  }
+  return found;
+}
+
 export function fmtDateTime(iso: string | null, tz: string) {
   if (!iso) return '—';
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso;
-  return new Intl.DateTimeFormat('en-GB', {
-    timeZone: tz,
-    day: 'numeric',
-    month: 'short',
-    year: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-  }).format(date);
+  return formatter(dateTimeFormats, tz, true).format(date);
 }
 
 export function fmtDate(iso: string | null, tz: string) {
   if (!iso) return '—';
   const date = new Date(iso.length === 10 ? `${iso}T12:00:00Z` : iso);
   if (Number.isNaN(date.getTime())) return iso;
-  return new Intl.DateTimeFormat('en-GB', {
-    timeZone: tz,
-    day: 'numeric',
-    month: 'short',
-    year: 'numeric',
-  }).format(date);
+  return formatter(dateFormats, tz, false).format(date);
 }
 
 export function localInput(date = new Date()) {

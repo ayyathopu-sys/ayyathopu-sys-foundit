@@ -10,6 +10,8 @@ import {
 } from '../src/foundit/types';
 import { scorePair, type MatchItem, type ZoneInfo } from '../src/foundit/matching';
 import { transition, type CaseAction } from '../src/foundit/workflow';
+import { base64ToBytes, parsePhoto, sha256 } from './photos';
+import { resetDemo, seedDemo } from './demo';
 
 interface D1Result<T> {
   results: T[];
@@ -24,6 +26,7 @@ interface D1Statement {
 
 interface D1Database {
   prepare(query: string): D1Statement;
+  batch(statements: D1Statement[]): Promise<unknown>;
 }
 
 interface Env {
@@ -62,7 +65,6 @@ interface Profile {
 }
 
 const BODY_LIMIT = 6_000_000;
-const PHOTO_LIMIT = 5_000_000;
 
 const ZONES = [
   { id: 'z-library', name: 'Library', group: 'central', sort: 1 },
@@ -168,26 +170,30 @@ async function run(env: Env, sql: string, ...params: unknown[]): Promise<void> {
 
 let schemaPromise: Promise<void> | undefined;
 
+const ZONE_UPSERT =
+  'INSERT INTO zones (id, name, zone_group, sort) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name, zone_group = excluded.zone_group, sort = excluded.sort';
+
+// One D1 batch runs every statement in one round trip. A failed batch clears
+// the promise, so the next request tries again instead of failing forever.
+async function createSchema(env: Env) {
+  const statements = schemaSql
+    .split(';')
+    .map((statement) => statement.trim())
+    .filter(Boolean)
+    .map((statement) => env.DB.prepare(statement));
+  for (const zone of ZONES) {
+    statements.push(env.DB.prepare(ZONE_UPSERT).bind(zone.id, zone.name, zone.group, zone.sort));
+  }
+  await env.DB.batch(statements);
+}
+
 async function ensureSchema(env: Env) {
-  schemaPromise ??= (async () => {
-    const statements = schemaSql
-      .split(';')
-      .map((s) => s.trim())
-      .filter(Boolean);
-    for (const statement of statements) {
-      await env.DB.prepare(statement).run();
-    }
-    for (const zone of ZONES) {
-      await run(
-        env,
-        'INSERT INTO zones (id, name, zone_group, sort) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name, zone_group = excluded.zone_group, sort = excluded.sort',
-        zone.id,
-        zone.name,
-        zone.group,
-        zone.sort,
-      );
-    }
-  })();
+  if (!schemaPromise) {
+    schemaPromise = createSchema(env).catch((error: unknown) => {
+      schemaPromise = undefined;
+      throw error;
+    });
+  }
   return schemaPromise;
 }
 
@@ -260,6 +266,7 @@ function guardMutation(request: Request, env: Env) {
 }
 
 async function readJson(request: Request): Promise<Record<string, unknown> | null> {
+  if (Number(request.headers.get('content-length') ?? 0) > BODY_LIMIT) return null;
   const text = await request.text();
   if (text.length > BODY_LIMIT) return null;
   try {
@@ -379,114 +386,98 @@ function toFoundItem(row: FoundRow): MatchItem {
   };
 }
 
-async function storePair(
+function scoreRow(lost: LostRow, found: FoundRow, zones: ZoneInfo[]): { score: number; reasons: string } | null {
+  const result = scorePair(toLostItem(lost), toFoundItem(found), zones);
+  if (!result || result.score < 30) return null;
+  return {
+    score: result.score,
+    reasons: JSON.stringify({
+      score: result.score,
+      band: result.band,
+      activeSignals: result.activeSignals,
+      caps: result.caps,
+      signals: result.reasons,
+    }),
+  };
+}
+
+function pairStatements(
   env: Env,
   lost: LostRow,
   found: FoundRow,
   zones: ZoneInfo[],
-): Promise<void> {
-  const result = scorePair(toLostItem(lost), toFoundItem(found), zones);
-  const existing = await one<{ status: string }>(
-    env,
-    'SELECT status FROM matches WHERE lost_report_id = ? AND found_item_id = ?',
-    lost.id,
-    found.id,
-  );
-
-  if (!result || result.score < 30) {
+  existingStatus: string | undefined,
+): D1Statement[] {
+  const rating = scoreRow(lost, found, zones);
+  if (!rating) {
     // A pair that always existed but fell below 30 is removed, unless staff reviewed it.
-    if (existing && existing.status === 'candidate') {
-      await run(
-        env,
-        "DELETE FROM matches WHERE lost_report_id = ? AND found_item_id = ? AND status = 'candidate'",
-        lost.id,
-        found.id,
-      );
-    }
-    return;
+    return existingStatus === 'candidate'
+      ? [
+          env.DB.prepare(
+            "DELETE FROM matches WHERE lost_report_id = ? AND found_item_id = ? AND status = 'candidate'",
+          ).bind(lost.id, found.id),
+        ]
+      : [];
   }
-
-  const reasons = JSON.stringify({
-    score: result.score,
-    band: result.band,
-    activeSignals: result.activeSignals,
-    caps: result.caps,
-    signals: result.reasons,
-  });
-
-  if (!existing) {
-    await run(
-      env,
-      "INSERT INTO matches (id, lost_report_id, found_item_id, score, reasons, status, created_at) VALUES (?, ?, ?, ?, ?, 'candidate', ?) ON CONFLICT(lost_report_id, found_item_id) DO NOTHING",
-      uid(),
-      lost.id,
-      found.id,
-      result.score,
-      reasons,
-      nowIso(),
-    );
-    return;
+  if (!existingStatus) {
+    return [
+      env.DB.prepare(
+        "INSERT INTO matches (id, lost_report_id, found_item_id, score, reasons, status, created_at) VALUES (?, ?, ?, ?, ?, 'candidate', ?) ON CONFLICT(lost_report_id, found_item_id) DO NOTHING",
+      ).bind(uid(), lost.id, found.id, rating.score, rating.reasons, nowIso()),
+    ];
   }
-
-  await run(
-    env,
-    "UPDATE matches SET score = ?, reasons = ? WHERE lost_report_id = ? AND found_item_id = ? AND status = 'candidate'",
-    result.score,
-    reasons,
-    lost.id,
-    found.id,
-  );
+  if (existingStatus !== 'candidate') return [];
+  return [
+    env.DB.prepare(
+      "UPDATE matches SET score = ?, reasons = ? WHERE lost_report_id = ? AND found_item_id = ? AND status = 'candidate'",
+    ).bind(rating.score, rating.reasons, lost.id, found.id),
+  ];
 }
 
 async function matchForLost(env: Env, lostId: string) {
   const lost = await one<LostRow>(env, 'SELECT * FROM lost_reports WHERE id = ?', lostId);
   if (!lost) return;
-  const zones = await zoneList(env);
-  const foundItems = await many<FoundRow>(env, "SELECT * FROM found_items WHERE status = 'in_storage'");
-  for (const found of foundItems) await storePair(env, lost, found, zones);
-  await run(
-    env,
-    'DELETE FROM matches WHERE lost_report_id = ? AND status = ? AND score < 30',
-    lostId,
-    'candidate',
+  const [zones, foundItems, existing] = await Promise.all([
+    zoneList(env),
+    many<FoundRow>(env, "SELECT * FROM found_items WHERE status = 'in_storage'"),
+    many<{ found_item_id: string; status: string }>(
+      env,
+      'SELECT found_item_id, status FROM matches WHERE lost_report_id = ?',
+      lostId,
+    ),
+  ]);
+  const current = new Map(existing.map((row) => [row.found_item_id, row.status]));
+  const statements: D1Statement[] = [];
+  for (const found of foundItems) {
+    statements.push(...pairStatements(env, lost, found, zones, current.get(found.id)));
+  }
+  statements.push(
+    env.DB.prepare("DELETE FROM matches WHERE lost_report_id = ? AND status = 'candidate' AND score < 30").bind(lostId),
   );
+  await env.DB.batch(statements);
 }
 
 async function matchForFound(env: Env, foundId: string) {
   const found = await one<FoundRow>(env, 'SELECT * FROM found_items WHERE id = ?', foundId);
   if (!found || found.status !== 'in_storage') return;
-  const zones = await zoneList(env);
-  const lostReports = await many<LostRow>(env, "SELECT * FROM lost_reports WHERE status IN ('open', 'in_review')");
-  for (const lost of lostReports) await storePair(env, lost, found, zones);
-  await run(
-    env,
-    'DELETE FROM matches WHERE found_item_id = ? AND status = ? AND score < 30',
-    foundId,
-    'candidate',
-  );
-}
-
-// ---------- photos ----------
-
-function parsePhoto(value: unknown): { bytes: Uint8Array; type: string; base64: string; error?: string } | null {
-  if (typeof value !== 'string' || !value) return null;
-  const match = /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/.exec(value);
-  if (!match) return { bytes: new Uint8Array(), type: '', base64: '', error: 'Photo must be a JPEG, PNG or WebP image.' };
-  const base64 = match[2];
-  const binary = atob(base64);
-  if (binary.length > PHOTO_LIMIT) {
-    return { bytes: new Uint8Array(), type: match[1], base64: '', error: 'Photo is larger than 5 MB. Use a smaller image.' };
+  const [zones, lostReports, existing] = await Promise.all([
+    zoneList(env),
+    many<LostRow>(env, "SELECT * FROM lost_reports WHERE status IN ('open', 'in_review')"),
+    many<{ lost_report_id: string; status: string }>(
+      env,
+      'SELECT lost_report_id, status FROM matches WHERE found_item_id = ?',
+      foundId,
+    ),
+  ]);
+  const current = new Map(existing.map((row) => [row.lost_report_id, row.status]));
+  const statements: D1Statement[] = [];
+  for (const lost of lostReports) {
+    statements.push(...pairStatements(env, lost, found, zones, current.get(lost.id)));
   }
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
-  return { bytes, type: match[1], base64 };
-}
-
-async function sha256(bytes: Uint8Array) {
-  const digest = await crypto.subtle.digest('SHA-256', bytes);
-  return Array.from(new Uint8Array(digest))
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join('');
+  statements.push(
+    env.DB.prepare("DELETE FROM matches WHERE found_item_id = ? AND status = 'candidate' AND score < 30").bind(foundId),
+  );
+  await env.DB.batch(statements);
 }
 
 // ---------- API ----------
@@ -738,8 +729,9 @@ export async function handleApi(
     const zone = await one<{ id: string }>(env, 'SELECT id FROM zones WHERE id = ?', zoneId);
     if (!zone) return json({ error: 'Check the highlighted fields.', fields: { zoneId: 'Unknown zone.' } }, 400);
 
-    const photo = parsePhoto(body.photo);
-    if (photo?.error) return fail(400, photo.error);
+    const parsed = parsePhoto(body.photo);
+    if (parsed && !parsed.ok) return fail(400, parsed.error);
+    const photo = parsed?.ok ? parsed.photo : null;
     if (photo && isSensitive(category)) {
       return fail(400, 'Do not photograph IDs, wallets or documents. Log category, zone and storage location only.');
     }
@@ -868,11 +860,12 @@ export async function handleApi(
       photoMatch[1],
     );
     if (!row?.photo_data || !row.photo_type) return fail(404, 'No photo for this item.');
-    const binary = atob(row.photo_data);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
-    return new Response(bytes, {
-      headers: { 'content-type': row.photo_type, 'cache-control': 'private, no-store' },
+    return new Response(base64ToBytes(row.photo_data), {
+      headers: {
+        ...SECURITY_HEADERS,
+        'content-type': row.photo_type,
+        'cache-control': 'private, no-store',
+      },
     });
   }
 
@@ -1166,23 +1159,38 @@ export async function handleApi(
 
   if (path === '/api/dashboard' && method === 'GET') {
     const includeDemo = url.searchParams.get('includeDemo') === '1';
-    const demoClause = includeDemo ? '1 = 1' : 'is_demo = 0';
+    const foundClause = includeDemo ? '1 = 1' : 'is_demo = 0';
+    const lostClause = foundClause;
 
-    const logged = await one<{ n: number }>(env, `SELECT COUNT(*) AS n FROM found_items WHERE ${demoClause}`);
-    const returned = await one<{ n: number }>(env, `SELECT COUNT(*) AS n FROM found_items WHERE ${demoClause} AND status = 'returned'`);
-    const inStorage = await one<{ n: number }>(env, `SELECT COUNT(*) AS n FROM found_items WHERE ${demoClause} AND status = 'in_storage'`);
-    const openLost = await one<{ n: number }>(env, `SELECT COUNT(*) AS n FROM lost_reports WHERE ${demoClause} AND status IN ('open', 'in_review')`);
-    const openCases = await one<{ n: number }>(env, `SELECT COUNT(*) AS n FROM matches WHERE status IN ('in_review', 'verified')`);
+    // One query gives every count. The median runs beside it in the same round trip.
+    const [counts, durations] = await Promise.all([
+      one<{
+        logged: number;
+        returned: number;
+        inStorage: number;
+        openLost: number;
+        openCases: number;
+        demoItems: number;
+      }>(
+        env,
+        `SELECT
+           (SELECT COUNT(*) FROM found_items WHERE ${foundClause}) AS logged,
+           (SELECT COUNT(*) FROM found_items WHERE ${foundClause} AND status = 'returned') AS returned,
+           (SELECT COUNT(*) FROM found_items WHERE ${foundClause} AND status = 'in_storage') AS inStorage,
+           (SELECT COUNT(*) FROM lost_reports WHERE ${lostClause} AND status IN ('open', 'in_review')) AS openLost,
+           (SELECT COUNT(*) FROM matches WHERE status IN ('in_review', 'verified')) AS openCases,
+           (SELECT COUNT(*) FROM found_items WHERE is_demo = 1) AS demoItems`,
+      ),
+      many<{ hrs: number }>(
+        env,
+        `SELECT (julianday(h.handed_at) - julianday(fi.created_at)) * 24 AS hrs
+         FROM handovers h
+         JOIN matches m ON m.id = h.match_id
+         JOIN found_items fi ON fi.id = m.found_item_id
+         WHERE ${includeDemo ? '1 = 1' : 'fi.is_demo = 0'}`,
+      ),
+    ]);
 
-    const durationFilter = includeDemo ? '1 = 1' : 'fi.is_demo = 0';
-    const durations = await many<{ hrs: number }>(
-      env,
-      `SELECT (julianday(h.handed_at) - julianday(fi.created_at)) * 24 AS hrs
-       FROM handovers h
-       JOIN matches m ON m.id = h.match_id
-       JOIN found_items fi ON fi.id = m.found_item_id
-       WHERE ${durationFilter}`,
-    );
     const sorted = durations.map((d) => d.hrs).filter((n) => Number.isFinite(n)).sort((a, b) => a - b);
     let median: number | null = null;
     if (sorted.length > 0) {
@@ -1190,20 +1198,18 @@ export async function handleApi(
       median = sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid];
     }
 
-    const demoItems = await one<{ n: number }>(env, 'SELECT COUNT(*) AS n FROM found_items WHERE is_demo = 1');
-
-    const loggedCount = logged?.n ?? 0;
-    const returnedCount = returned?.n ?? 0;
+    const loggedCount = counts?.logged ?? 0;
+    const returnedCount = counts?.returned ?? 0;
 
     return json({
       itemsLogged: loggedCount,
       itemsReturned: returnedCount,
       returnRate: loggedCount === 0 ? 0 : Math.round((returnedCount / loggedCount) * 1000) / 10,
       medianHours: median === null ? null : Math.round(median * 10) / 10,
-      inStorage: inStorage?.n ?? 0,
-      openLost: openLost?.n ?? 0,
-      openCases: openCases?.n ?? 0,
-      demoItems: demoItems?.n ?? 0,
+      inStorage: counts?.inStorage ?? 0,
+      openLost: counts?.openLost ?? 0,
+      openCases: counts?.openCases ?? 0,
+      demoItems: counts?.demoItems ?? 0,
       includesDemo: includeDemo,
     });
   }
@@ -1219,203 +1225,16 @@ export async function handleApi(
   }
 
   if (path === '/api/demo/seed' && method === 'POST') {
-    const stamp = nowIso();
-    const userId = profile.id;
+    // Reset, then write the demo rows in batches.
+    const { foundItems, lostReports, lostIds } = await seedDemo(env.DB, profile.id);
+    await Promise.all(lostIds.map((lostId) => matchForLost(env, lostId)));
 
-    // Reset only demo rows first so repeated clicks do not duplicate.
-    const demoMatches = await many<{ id: string }>(env, 'SELECT id FROM matches WHERE lost_report_id LIKE ?', 'demo-%');
-    for (const m of demoMatches) {
-      await run(env, 'DELETE FROM handovers WHERE match_id = ?', m.id);
-      await run(env, 'DELETE FROM notifications WHERE match_id = ?', m.id);
-    }
-    await run(env, 'DELETE FROM matches WHERE lost_report_id LIKE ?', 'demo-%');
-    await run(env, 'DELETE FROM found_private_notes WHERE found_item_id LIKE ?', 'demo-%');
-    await run(env, 'DELETE FROM found_items WHERE id LIKE ?', 'demo-%');
-    await run(env, 'DELETE FROM lost_reports WHERE id LIKE ?', 'demo-%');
-
-    const found = [
-      {
-        id: 'demo-found-laptop',
-        ref: 'FI-9001',
-        category: 'electronics',
-        title: 'Black Lenovo ThinkPad laptop',
-        description: 'Black Lenovo ThinkPad laptop in a black sleeve with a charger.',
-        brand: 'Lenovo',
-        color: 'Black',
-        zone: 'z-library',
-        foundAt: new Date(Date.now() - 2 * 3_600_000).toISOString(),
-        storage: 'Shelf A, box 3',
-        notes: 'Red panda sticker on the lid. Serial ends 4471.',
-        photo: false,
-      },
-      {
-        id: 'demo-found-dell',
-        ref: 'FI-9002',
-        category: 'electronics',
-        title: 'Black Dell laptop',
-        description: 'Black Dell laptop, charger missing.',
-        brand: 'Dell',
-        color: 'Black',
-        zone: 'z-block-b',
-        foundAt: new Date(Date.now() - 5 * 3_600_000).toISOString(),
-        storage: 'Shelf B, box 1',
-        notes: 'Dented corner on the right.',
-        photo: false,
-      },
-      {
-        id: 'demo-found-wallet',
-        ref: 'FI-9003',
-        category: 'wallet',
-        title: 'Brown leather wallet',
-        description: '',
-        brand: null,
-        color: 'Brown',
-        zone: 'z-cafeteria',
-        foundAt: new Date(Date.now() - 26 * 3_600_000).toISOString(),
-        storage: 'Locked drawer 2',
-        notes: 'Two cards inside and a bus pass. No cash counted.',
-        photo: false,
-      },
-      {
-        id: 'demo-found-id',
-        ref: 'FI-9004',
-        category: 'id_card',
-        title: 'Student ID card',
-        description: '',
-        brand: null,
-        color: null,
-        zone: 'z-block-a',
-        foundAt: new Date(Date.now() - 50 * 3_600_000).toISOString(),
-        storage: 'Locked drawer 1',
-        notes: 'Name matches the photo. No photocopy taken.',
-        photo: false,
-      },
-      {
-        id: 'demo-found-bag',
-        ref: 'FI-9005',
-        category: 'bag',
-        title: 'Navy blue backpack',
-        description: 'Navy blue backpack with a laptop pocket and a water bottle.',
-        brand: 'Wildcraft',
-        color: 'Navy',
-        zone: 'z-sports',
-        foundAt: new Date(Date.now() - 8 * 3_600_000).toISOString(),
-        storage: 'Shelf C, box 2',
-        notes: 'Keychain with a small metal torch.',
-        photo: false,
-      },
-      {
-        id: 'demo-found-keys',
-        ref: 'FI-9006',
-        category: 'keys',
-        title: 'Bunch of three keys',
-        description: 'Three keys on a steel ring.',
-        brand: null,
-        color: 'Silver',
-        zone: 'z-hostel',
-        foundAt: new Date(Date.now() - 12 * 3_600_000).toISOString(),
-        storage: 'Locked drawer 1',
-        notes: 'One blue plastic tag, number unreadable.',
-        photo: false,
-      },
-    ];
-
-    for (const item of found) {
-      await run(
-        env,
-        'INSERT INTO found_items (id, ref_code, logged_by, category, title, description, brand, color, zone_id, found_at, storage_location, photo_data, photo_type, photo_hash, ai_suggested, quick_log, status, created_at, is_demo) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 0, 0, ?, ?, 1)',
-        item.id,
-        item.ref,
-        userId,
-        item.category,
-        item.title,
-        item.description,
-        item.brand,
-        item.color,
-        item.zone,
-        item.foundAt,
-        item.storage,
-        'in_storage',
-        stamp,
-      );
-      await run(env, 'INSERT INTO found_private_notes (found_item_id, notes) VALUES (?, ?)', item.id, item.notes);
-    }
-
-    const lost = [
-      {
-        id: 'demo-lost-lenovo',
-        ref: 'LR-9001',
-        category: 'electronics',
-        title: 'Lenovo ThinkPad laptop',
-        description: 'Black Lenovo ThinkPad in a black sleeve, with its charger.',
-        brand: 'Lenovo',
-        color: 'Black',
-        zone: 'z-library',
-        lostAt: new Date(Date.now() - 4 * 3_600_000).toISOString(),
-        privateDetails: 'Red panda sticker on the lid. Serial ends 4471.',
-      },
-      {
-        id: 'demo-lost-hp',
-        ref: 'LR-9002',
-        category: 'electronics',
-        title: 'Black HP laptop',
-        description: 'Black HP laptop, no charger.',
-        brand: 'HP',
-        color: 'Black',
-        zone: 'z-cafeteria',
-        lostAt: new Date(Date.now() - 6 * 3_600_000).toISOString(),
-        privateDetails: 'Blue wallpaper with a mountain photo.',
-      },
-      {
-        id: 'demo-lost-headphones',
-        ref: 'LR-9003',
-        category: 'accessories',
-        title: 'White wireless earbuds',
-        description: 'White earbuds in a white case.',
-        brand: null,
-        color: 'White',
-        zone: 'z-block-a',
-        lostAt: new Date(Date.now() - 30 * 3_600_000).toISOString(),
-        privateDetails: 'Small scratch on the left bud. Case has a yellow band.',
-      },
-    ];
-
-    for (const report of lost) {
-      await run(
-        env,
-        'INSERT INTO lost_reports (id, ref_code, owner_id, category, title, description, brand, color, zone_id, lost_at, private_details, status, created_at, is_demo) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)',
-        report.id,
-        report.ref,
-        'demo-owner',
-        report.category,
-        report.title,
-        report.description,
-        report.brand,
-        report.color,
-        report.zone,
-        report.lostAt,
-        report.privateDetails,
-        'open',
-        stamp,
-      );
-    }
-
-    for (const report of lost) await matchForLost(env, report.id);
-
-    await audit(env, userId, 'demo.seeded', 'demo', 'seed', { foundItems: found.length, lostReports: lost.length });
-    return json({ ok: true, foundItems: found.length, lostReports: lost.length });
+    await audit(env, profile.id, 'demo.seeded', 'demo', 'seed', { foundItems, lostReports });
+    return json({ ok: true, foundItems, lostReports });
   }
 
   if (path === '/api/demo/reset' && method === 'POST') {
-    const demoMatches = await many<{ id: string }>(env, 'SELECT id FROM matches WHERE lost_report_id LIKE ?', 'demo-%');
-    for (const m of demoMatches) {
-      await run(env, 'DELETE FROM handovers WHERE match_id = ?', m.id);
-      await run(env, 'DELETE FROM notifications WHERE match_id = ?', m.id);
-    }
-    await run(env, 'DELETE FROM matches WHERE lost_report_id LIKE ?', 'demo-%');
-    await run(env, 'DELETE FROM found_private_notes WHERE found_item_id LIKE ?', 'demo-%');
-    await run(env, 'DELETE FROM found_items WHERE id LIKE ?', 'demo-%');
-    await run(env, 'DELETE FROM lost_reports WHERE id LIKE ?', 'demo-%');
+    await resetDemo(env.DB);
     await audit(env, profile.id, 'demo.reset', 'demo', 'reset', {});
     return json({ ok: true });
   }
@@ -1432,8 +1251,10 @@ export async function handleApi(
     if (isSensitive(category)) {
       return fail(400, 'ID card, wallet and document photos are never sent to the vision model.');
     }
-    const photo = parsePhoto(body.photo);
-    if (!photo || photo.error) return fail(400, photo?.error ?? 'Add a photo first.');
+    const parsed = parsePhoto(body.photo);
+    if (!parsed) return fail(400, 'Add a photo first.');
+    if (!parsed.ok) return fail(400, parsed.error);
+    const photo = parsed.photo;
 
     const base = vision.base;
     const prompt =
