@@ -1,0 +1,29 @@
+# Dependencies and build output
+node_modules/
+dist/
+coverage/
+worker.js
+
+# Local tool and editor state
+.wrangler/
+.vscode/
+.freebuff/
+.venv/
+venv/
+
+# Secrets. Never commit these.
+.env
+.env.*
+.dev.vars
+apikey
+
+# Local logs and screen captures
+*.log
+images/ui-check-found.png
+
+# Files from other experiments in this folder, and the key inside main.py
+main.py
+2sysrespondmain.py
+
+# Old prototype sources, kept on disk for reference only
+legacy/

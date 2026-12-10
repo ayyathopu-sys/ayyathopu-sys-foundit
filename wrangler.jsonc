@@ -1,0 +1,22 @@
+{
+  "name": "dharohar-local",
+  "main": "./worker.js",
+  "compatibility_date": "2026-11-01",
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "run_worker_first": true
+  },
+  "vars": {
+    "FREEBUFF_CLIENT_ID": "93072e9b-45e0-4dd6-b3de-46b305599b3a",
+    "FREEBUFF_ISSUER": "https://freebuff.com/oidc",
+    "APP_ORIGIN": "http://127.0.0.1:5173"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "dharohar-local",
+      "database_id": "b0d9bbdf-ff37-426b-8cb4-9c4ffcc84cca"
+    }
+  ]
+}
