@@ -4,6 +4,9 @@ FoundIt is a working prototype of a university lost-and-found desk. Staff log fo
 report. The desk sees a ranked shortlist with the reason for every score, verifies ownership in person, and records
 the handover. The only AI is optional photo auto-fill.
 
+Public site: **https://foundit-i3bu5f.freebuff.site** (Sign in with Freebuff). The first account to sign in runs the
+desk. Use the Demo data page to load or clear the demo rows.
+
 Run:
 
 ```bash
